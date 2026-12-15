@@ -22,15 +22,18 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger,
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
 import { useOptimizeTracker } from "@/lib/optimize-tracker";
 import { usePersistentState, setStringCodec, mapStringCodec } from "@/lib/use-persistent-state";
+import { usePolling } from "@/lib/use-polling";
 import { cn } from "@/lib/utils";
+
+// Result rows key frames by basename; selections hold full Volume paths.
+const frameBasename = (p: string) => p.split("/").pop() || p;
 
 type FrameSource = "extracted" | "eval" | "labeled";
 
@@ -115,7 +118,7 @@ export default function Playground({
   const [labels, setLabels] = useState<Map<string, FrameLabel>>(new Map());
 
   // ── selection state (persists across tab switch and page reload) ─────
-  const [frameSource, setFrameSource] = usePersistentState<FrameSource>("vlmwb.pg.frameSource", "eval");
+  const [frameSource, setFrameSource] = usePersistentState<FrameSource>("vlmwb.pg.frameSource", "extracted");
   const [videoFilter, setVideoFilter] = usePersistentState<string>("vlmwb.pg.videoFilter", "__all__");
   // Subsample interval in seconds (default 30). 0 = "show everything".
   const [intervalSec, setIntervalSec] = usePersistentState<number>("vlmwb.pg.intervalSec", 30);
@@ -188,13 +191,16 @@ export default function Playground({
     startedAt: number;
     finishedAt?: number;
   };
+  // Runs the user stopped: their late poll responses must not resurrect them.
+  const stoppedRunIdsRef = useRef<Set<string>>(new Set());
   const [localRuns, setLocalRuns] = usePersistentState<Record<string, LocalRun>>(
     "vlmwb.pg.localRuns", {},
   );
 
   // On mount, scrub any stale "submitting" entries — they can't be resumed
   // because we never got back a databricks_run_id. Mark them failed so the
-  // UI shows something instead of an indefinite spinner.
+  // UI shows something instead of an indefinite spinner. Also clear transient
+  // run state (runDuration, progress) since these shouldn't survive a reload.
   useEffect(() => {
     setLocalRuns((cur) => {
       let changed = false;
@@ -209,6 +215,10 @@ export default function Playground({
       }
       return changed ? next : cur;
     });
+    // Clear transient run state on mount
+    setRunDuration(null);
+    setProgress(null);
+    setRunError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -385,16 +395,16 @@ export default function Playground({
   // Background poller for any local-model jobs still running. Tolerates
   // transient errors (proxy 502 etc.) — only marks failed after 8 in a row.
   const localErrCountsRef = useRef<Record<string, number>>({});
-  useEffect(() => {
-    const inflight = Object.values(localRuns).filter((r) => r.state === "running" || r.state === "submitting");
-    if (inflight.length === 0) return;
-    let stopped = false;
-    const tick = async () => {
-      if (stopped) return;
+  const hasInflightLocal = Object.values(localRuns).some((r) => r.state === "running" || r.state === "submitting");
+
+  usePolling(
+    async () => {
+      const inflight = Object.values(localRuns).filter((r) => r.state === "running" || r.state === "submitting");
       await Promise.all(inflight.map(async (r) => {
         if (r.state !== "running") return;
         try {
           const s = await api.localRunStatus(r.runId, r.databricksRunId);
+          if (stoppedRunIdsRef.current.has(r.runId)) return;
           localErrCountsRef.current[r.runId] = 0;
           if (s.life_cycle_state === "TERMINATED" && s.result_state === "SUCCESS") {
             // Fold rows into the results Map. The notebook writes `frame` as
@@ -444,23 +454,19 @@ export default function Playground({
           }
         }
       }));
-    };
-    tick();
-    const interval = setInterval(tick, 8000);
-    return () => { stopped = true; clearInterval(interval); };
-    // re-subscribe whenever the set of inflight run IDs changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [Object.values(localRuns).filter((r) => r.state === "running" || r.state === "submitting").map((r) => r.runId).join(",")]);
+    },
+    8000,
+    () => !hasInflightLocal
+  );
 
   // Keep `running` in sync with whether any local GPU job is still in
   // flight. Also handles the refresh-recovery case: if localRuns came back
   // from localStorage with "running" entries, this flips `running` on so
   // the UI shows the spinning indicators and disables the Run button.
   useEffect(() => {
-    const inflight = Object.values(localRuns).some((r) => r.state === "running" || r.state === "submitting");
-    if (inflight && !running) setRunning(true);
-    if (!inflight && running && cancelRef.current === null) setRunning(false);
-  }, [localRuns, running]);
+    if (hasInflightLocal && !running) setRunning(true);
+    if (!hasInflightLocal && running && cancelRef.current === null) setRunning(false);
+  }, [hasInflightLocal, running]);
 
   useEffect(() => {
     setFrames(null);
@@ -469,6 +475,18 @@ export default function Playground({
       .then(setFrames)
       .catch((e) => setLoadError(`frames: ${e.message}`));
   }, [frameSource]);
+
+  // Drop selections that aren't in the loaded frame list (e.g. persisted from
+  // another source or an earlier session) so they can't linger in the results
+  // grid or be sent with the next Run.
+  useEffect(() => {
+    if (!frames) return;
+    const present = new Set(frames.map((f) => f.path));
+    setSelectedFrames((prev) => {
+      const next = new Set(Array.from(prev).filter((p) => present.has(p)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [frames]);
 
   // Fetch labels for every loaded frame path so we can render gold-truth
   // chips + accuracy stats. Cheap: a single batched call keyed by paths.
@@ -560,13 +578,13 @@ export default function Playground({
 
   const startRun = (mode: "missing" | "all" = "missing") => {
     if (running) return;
-    if (selectedFrames.size === 0) return;
+    if (runFrames.length === 0) return;
     if (selectedModels.size === 0 && selectedLocalModels.size === 0) return;
 
     // Delta semantics by default: keep existing results, only run missing
     // (model, frame) cells. mode === "all" forces a re-fetch of every cell
     // (used by the "Re-run all" button).
-    const framePaths = Array.from(selectedFrames);
+    const framePaths = runFrames;
     const isMissing = (m: string, p: string) =>
       mode === "all" || !results.has(`${m}::${p.split("/").pop() || p}`);
     const gatewayMissing: Record<string, string[]> = {};
@@ -615,11 +633,12 @@ export default function Playground({
     // smallest scope we can request.
     const gatewayEntries = Object.entries(gatewayMissing);
     let pendingGateway = gatewayEntries.length;
+    const cancels: Array<() => void> = [];
     if (pendingGateway === 0) {
       cancelRef.current = null;
     }
     for (const [modelName, framesForModel] of gatewayEntries) {
-      api.playgroundRun(
+      const cancel = api.playgroundRun(
         { frame_paths: framesForModel, model_names: [modelName], prompt },
         {
           onResponse: (resp) => {
@@ -637,7 +656,8 @@ export default function Playground({
               for (const r of resp.results) next.delete(`${r.model}::${r.frame}`);
               return next;
             });
-            setProgress((cur) => cur ? { ...cur, done: cur.done + resp.successful } : cur);
+            // Count both successful and failed frames (resp.results.length)
+            setProgress((cur) => cur ? { ...cur, done: cur.done + resp.results.length } : cur);
             setRunDuration(Number(((performance.now() - t0) / 1000).toFixed(2)));
             pendingGateway -= 1;
             if (pendingGateway === 0) cancelRef.current = null;
@@ -657,6 +677,8 @@ export default function Playground({
               }
               return next;
             });
+            // Count failed frames in progress
+            setProgress((cur) => cur ? { ...cur, done: cur.done + framesForModel.length } : cur);
             pendingGateway -= 1;
             if (pendingGateway === 0) cancelRef.current = null;
             const anyLocal = Object.values(localRuns).some((r) => r.state === "running" || r.state === "submitting");
@@ -664,6 +686,12 @@ export default function Playground({
           },
         }
       );
+      cancels.push(cancel);
+    }
+    if (cancels.length > 0) {
+      cancelRef.current = () => {
+        cancels.forEach((c) => c());
+      };
     }
 
     // 2) Local models — submit one GPU job per model, with only that
@@ -706,9 +734,39 @@ export default function Playground({
     });
   };
 
-  const stopRun = () => {
+  const stopRun = async () => {
     cancelRef.current?.();
     cancelRef.current = null;
+
+    // Cancel any running local jobs, and mark them stopped right away so the
+    // poller ignores them (a failed cancel is reported on the run, not hidden).
+    const stopping = Object.values(localRuns).filter((r) => r.state === "running" || r.state === "submitting");
+    for (const run of stopping) stoppedRunIdsRef.current.add(run.runId);
+    const cancelErrors: Record<string, string> = {};
+    for (const run of stopping) {
+      const databricksRunId = parseInt(run.databricksRunId, 10);
+      if (isNaN(databricksRunId)) continue;
+      try {
+        await api.cancelRun(databricksRunId);
+      } catch (e) {
+        cancelErrors[run.modelName] = (e as Error).message;
+      }
+    }
+    if (stopping.length) {
+      setLocalRuns((cur) => {
+        const next = { ...cur };
+        for (const run of stopping) {
+          next[run.modelName] = {
+            ...next[run.modelName], state: "failed", finishedAt: Date.now(),
+            error: cancelErrors[run.modelName]
+              ? `stopped in the UI, but cancelling the job failed: ${cancelErrors[run.modelName]}`
+              : "stopped by user",
+          };
+        }
+        return next;
+      });
+    }
+
     setRunning(false);
     setInFlight(new Set());  // resolve all spinners back to prior result / —
   };
@@ -724,16 +782,27 @@ export default function Playground({
     if (results.size === 0) return;
     // Top vote across results = candidate "best model"
     const counts = new Map<string, number>();
+    const selectedBase = new Set(Array.from(selectedFrames, frameBasename));
     for (const r of results.values()) {
-      if (!r.ok) continue;
+      if (!r.ok || !selectedBase.has(frameBasename(r.frame)) || !allRunModels.includes(r.model)) continue;
       const cls = primaryClass(r.parsed);
       if (cls) {
         counts.set(r.model, (counts.get(r.model) || 0) + 1);
       }
     }
-    const first = allRunModels[0] ?? "";
-    setSaveBestModel(first);
-    setSaveName(`${first.replace(/^databricks-/, "") || "snapshot"} ${new Date().toLocaleString()}`);
+    // Use the model with the highest vote count, or first if no votes
+    let bestModel = allRunModels[0] ?? "";
+    if (counts.size > 0) {
+      let maxVotes = 0;
+      for (const [model, votes] of counts) {
+        if (votes > maxVotes) {
+          maxVotes = votes;
+          bestModel = model;
+        }
+      }
+    }
+    setSaveBestModel(bestModel);
+    setSaveName(`${bestModel.replace(/^databricks-/, "") || "snapshot"} ${new Date().toLocaleString()}`);
     setSaveError(null);
     setSaveSuccess(null);
     setSaveOpen(true);
@@ -744,6 +813,12 @@ export default function Playground({
     setSaving(true);
     setSaveError(null);
     try {
+      // Filter results to selectedFrames × allRunModels. Result rows key frames
+      // by basename while selectedFrames holds full Volume paths.
+      const selectedBase = new Set(Array.from(selectedFrames, frameBasename));
+      const filteredResults = Array.from(results.values()).filter(
+        (r) => selectedBase.has(frameBasename(r.frame)) && allRunModels.includes(r.model)
+      );
       const resp = await api.saveSnapshot({
         name: saveName.trim(),
         frame_paths: Array.from(selectedFrames),
@@ -752,7 +827,7 @@ export default function Playground({
         model_names: allRunModels,
         prompt,
         best_model: saveBestModel || null,
-        results: Array.from(results.values()),
+        results: filteredResults,
         elapsed_s: runDuration ?? undefined,
       });
       setSaveSuccess(resp.id);
@@ -768,6 +843,7 @@ export default function Playground({
   const loadSnapshot = async (id: string) => {
     try {
       const s = await api.getSnapshot(id);
+      setVideoFilter("__all__");  // snapshot frames may span videos
       setSelectedFrames(new Set(s.frame_paths));
       // Partition the snapshot's models into AI Gateway vs local. Stuffing
       // local model names into selectedModels would make the next Run
@@ -801,14 +877,23 @@ export default function Playground({
   };
 
   // ── derived for the results matrix ───────────────────────────────────
-  const runFrames = useMemo(() => Array.from(selectedFrames).sort(), [selectedFrames]);
+  // Selected frames that belong to the current video filter — the grid, Run
+  // and the selection count all use this, never frames from another video.
+  const runFrames = useMemo(() => {
+    let sel = Array.from(selectedFrames);
+    if (frames && videoFilter !== "__all__") {
+      const inVideo = new Set(frames.filter((f) => f.video === videoFilter).map((f) => f.path));
+      sel = sel.filter((p) => inVideo.has(p));
+    }
+    return sel.sort();
+  }, [selectedFrames, frames, videoFilter]);
   const runModels = useMemo(
     () => [...Array.from(selectedModels), ...Array.from(selectedLocalModels)].sort(),
     [selectedModels, selectedLocalModels],
   );
   const canRun =
     !running &&
-    selectedFrames.size > 0 &&
+    runFrames.length > 0 &&
     (selectedModels.size > 0 || selectedLocalModels.size > 0);
 
   // The right column carries a wide model-results table that can grow
@@ -827,13 +912,17 @@ export default function Playground({
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle className="text-base">Frames</CardTitle>
             <div className="flex items-center gap-2">
-              <Badge variant="secondary">{selectedFrames.size} / {visibleFrames.length} selected</Badge>
+              <Badge variant="secondary">{runFrames.length} / {visibleFrames.length} selected</Badge>
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs">Source</Label>
-              <Select value={frameSource} onValueChange={(v) => setFrameSource(v as FrameSource)}>
+              <Select value={frameSource} onValueChange={(v) => {
+                setFrameSource(v as FrameSource);
+                setVideoFilter("__all__");     // videos differ per source
+                setSelectedFrames(new Set());  // start empty for the new source
+              }}>
                 <SelectTrigger className="h-8">
                   <SelectValue />
                 </SelectTrigger>
@@ -870,7 +959,10 @@ export default function Playground({
               <Label className="text-xs">Video</Label>
               <Select
                 value={videoFilter}
-                onValueChange={setVideoFilter}
+                onValueChange={(v) => {
+                  setVideoFilter(v);
+                  setSelectedFrames(new Set());  // a new video starts with nothing selected
+                }}
                 disabled={videoOptions.length === 0}
               >
                 <SelectTrigger className="h-8" title={
@@ -1205,7 +1297,7 @@ export default function Playground({
               <Wand2 className="size-4" /> Optimize prompt…
             </Button>
             <span className="ml-auto text-xs text-muted-foreground">
-              {selectedFrames.size} frame(s) × {selectedModels.size} model(s) = {selectedFrames.size * selectedModels.size} call(s)
+              {runFrames.length} frame(s) × {selectedModels.size} model(s) = {runFrames.length * selectedModels.size} call(s)
             </span>
           </CardContent>
         </Card>
@@ -1806,7 +1898,10 @@ function ResultsMatrix({
                       ) : r ? (
                         <ResultCell row={r} goldLabel={gold} />
                       ) : localFailed ? (
-                        <div className="text-[11px] text-destructive" title={local.error}>job failed</div>
+                        <details className="text-[11px] text-destructive">
+                          <summary className="cursor-pointer font-medium">job failed</summary>
+                          <p className="mt-1 max-w-xs whitespace-pre-wrap break-words text-[10px]">{local.error}</p>
+                        </details>
                       ) : (
                         // No result + nothing in flight → this cell was
                         // never run. Dash communicates "not run" without
